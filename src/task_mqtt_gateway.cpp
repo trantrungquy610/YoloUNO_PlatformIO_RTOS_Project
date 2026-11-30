@@ -4,6 +4,8 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "global.h"
 #include "task_fan.h"
@@ -31,12 +33,44 @@ String statusTopic =
 String commandTopic =
     "yolouno/" + String(DEVICE_ID) + "/command";
 
+String responseTopicPrefix =
+    "yolouno/" + String(DEVICE_ID) + "/response/";
+
 // ========================================
 // MQTT CLIENT
 // ========================================
 
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
+
+static uint32_t rpcRequestIdFromTopic(const char *topic)
+{
+    const char *lastSlash = strrchr(topic, '/');
+    if (lastSlash == nullptr || lastSlash[1] == '\0')
+        return 0;
+    char *end = nullptr;
+    const unsigned long requestId = strtoul(lastSlash + 1, &end, 10);
+    if (*end != '\0' || requestId == 0 || requestId > UINT32_MAX)
+        return 0;
+    return static_cast<uint32_t>(requestId);
+}
+
+static void publishRpcResult(uint32_t requestId, bool success,
+                             int requestedPercent, const char *error = nullptr)
+{
+    if (requestId == 0)
+        return;
+    StaticJsonDocument<128> response;
+    response["success"] = success;
+    if (success)
+        response["fan_speed_percent"] = requestedPercent;
+    else if (error != nullptr)
+        response["error"] = error;
+    char payload[128];
+    serializeJson(response, payload, sizeof(payload));
+    const String topic = responseTopicPrefix + String(requestId);
+    mqttClient.publish(topic.c_str(), payload);
+}
 
 // ========================================
 // HANDLE COMMAND FROM GATEWAY
@@ -45,6 +79,7 @@ PubSubClient mqttClient(espClient);
 void mqttCallback(char *topic, byte *payload,
                   unsigned int length)
 {
+    const uint32_t requestId = rpcRequestIdFromTopic(topic);
     Serial.print("[MQTT] Received topic: ");
     Serial.println(topic);
 
@@ -53,6 +88,7 @@ void mqttCallback(char *topic, byte *payload,
     if (length >= sizeof(message))
     {
         Serial.println("[MQTT] Message too large!");
+        publishRpcResult(requestId, false, 0, "message_too_large");
         return;
     }
 
@@ -70,6 +106,7 @@ void mqttCallback(char *topic, byte *payload,
     if (error)
     {
         Serial.println("[MQTT] JSON parse failed!");
+        publishRpcResult(requestId, false, 0, "invalid_json");
         return;
     }
 
@@ -80,6 +117,7 @@ void mqttCallback(char *topic, byte *payload,
         if (!doc["params"].is<int>())
         {
             Serial.println("[MQTT] setFanSpeed expects integer params from 0 to 100");
+            publishRpcResult(requestId, false, 0, "params_must_be_integer");
             return;
         }
 
@@ -87,22 +125,25 @@ void mqttCallback(char *topic, byte *payload,
         if (requestedPercent < 0 || requestedPercent > 100)
         {
             Serial.println("[MQTT] Fan speed must be between 0 and 100");
+            publishRpcResult(requestId, false, 0, "speed_out_of_range");
             return;
         }
 
-        if (fan_set_speed_percent(static_cast<uint8_t>(requestedPercent)))
+        if (fan_set_speed_percent(static_cast<uint8_t>(requestedPercent), requestId))
         {
             Serial.printf("[MQTT] Fan speed command accepted: %d%%\n", requestedPercent);
         }
         else
         {
             Serial.println("[MQTT] Fan command rejected: fan queue is unavailable");
+            publishRpcResult(requestId, false, 0, "fan_queue_full");
         }
     }
     else
     {
         Serial.print("[MQTT] Unknown method: ");
         Serial.println(method);
+        publishRpcResult(requestId, false, 0, "unknown_method");
     }
 }
 
@@ -128,7 +169,10 @@ bool mqttConnect()
     {
         Serial.println("[MQTT] Connected!");
 
+        // Local dashboard uses /command; CoreIoT two-way RPC appends its request ID.
         mqttClient.subscribe(commandTopic.c_str(), 1);
+        const String rpcCommandTopic = commandTopic + "/+";
+        mqttClient.subscribe(rpcCommandTopic.c_str(), 1);
 
         Serial.print("[MQTT] Subscribed: ");
         Serial.println(commandTopic);
@@ -242,6 +286,13 @@ void mqtt_gateway_task(void *pvParameters)
         else
         {
             mqttClient.loop();
+
+            uint32_t requestId = 0;
+            uint8_t appliedPercent = 0;
+            while (fan_take_applied_command(requestId, appliedPercent))
+            {
+                publishRpcResult(requestId, true, appliedPercent);
+            }
 
             if (millis() - lastPublish >= publishInterval)
             {
